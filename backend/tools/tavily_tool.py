@@ -61,20 +61,31 @@ def search_hotels(
     checkout: str = "",
     budget: str = "",
     max_price: int | None = None,
+    min_price: int | None = None,
 ) -> str:
     """Search for hotels at a destination using Tavily."""
     dates_part = f" checkin {checkin} checkout {checkout}" if checkin else ""
     budget_lower = (budget or "").lower()
     is_budget = any(
         w in budget_lower
-        for w in ["cheap", "cheaper", "budget", "low", "lower", "economy", "affordable", "below", "under", "less", "inexpensive"]
+        for w in ["cheap", "cheaper", "cheapest", "budget friendly", "budget hotel", "budget option", "low price", "lower", "lowest", "economy", "affordable", "inexpensive"]
     )
-    if max_price:
+    is_luxury = any(
+        w in budget_lower
+        for w in ["costlier", "costly", "expensive", "pricier", "luxury", "premium", "upscale", "5 star", "4 star", "above", "over", "higher"]
+    )
+    if min_price is not None and max_price is not None:
+        budget_term = f"hotels between {min_price} and {max_price} INR per night"
+    elif min_price is not None:
+        budget_term = f"luxury upscale hotels above {min_price} INR per night"
+    elif max_price is not None:
         budget_term = f"budget hotels under {max_price} INR per night"
+    elif is_luxury:
+        budget_term = "luxury upscale premium 4 star 5 star hotels"
     elif is_budget:
         budget_term = "budget affordable cheap hotels"
     else:
-        budget_term = "best hotels"
+        budget_term = "best rated hotels"
     query = (
         f"{budget_term} in {destination}{dates_part} "
         f"price per night rating reviews "

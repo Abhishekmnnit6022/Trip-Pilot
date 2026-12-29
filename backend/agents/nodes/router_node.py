@@ -12,17 +12,19 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from backend.agents.state import TravelState
 from backend.agents.nodes.utils import extract_text, clean_llm_json
-from backend.tools.hotel_tool import extract_max_price_inr
+from backend.tools.hotel_tool import extract_price_range_inr
 from backend.llm_factory import get_llm, get_active_llm_info
 
 log = logging.getLogger(__name__)
 llm = get_llm()
 
 _HOTEL_REFINEMENT_RE = re.compile(
-    r"\b(cheaper|budget\s+(?:hotel|option|stay)|less\s+expensive|lower\s+price|"
+    r"\b(cheaper|costlier|costly|pricier|priciest|expensive|higher\s+price|higher|"
+    r"upscale|upgrade|luxury|premium|better\s+hotel|nicer\s+hotel|5\s*star|4\s*star|"
+    r"top\s+rated|budget\s+(?:hotel|option|stay)|less\s+expensive|lower\s+price|"
     r"more\s+affordable|more\s+hotel|other\s+hotel|different\s+hotel|another\s+hotel|"
     r"more\s+option|other\s+option|show\s+(?:me\s+)?more|hotel\s+option|stay\s+option|"
-    r"any\s+price|no\s+budget|no\s+limit|all\s+hotels|luxury\s+hotel)\b",
+    r"any\s+price|no\s+budget|no\s+limit|all\s+hotels|reset\s+budget)\b",
     re.IGNORECASE,
 )
 
@@ -30,6 +32,16 @@ _HALLUCINATED_HOTEL_REPLY_RE = re.compile(
     r"(new hotel cards|budget-friendly options.*below|found.*hotel.*options.*review)",
     re.IGNORECASE,
 )
+
+
+def _format_range_budget(min_p: int | None, max_p: int | None) -> str | None:
+    if min_p is not None and max_p is not None:
+        return f"between {min_p} and {max_p}"
+    if min_p is not None:
+        return f"above {min_p}"
+    if max_p is not None:
+        return f"below {max_p}"
+    return None
 
 
 def _is_hotel_refinement_request(state: TravelState, last_user_text: str, reply: str = "") -> bool:
@@ -50,7 +62,7 @@ def _is_hotel_refinement_request(state: TravelState, last_user_text: str, reply:
         return True
 
     has_hotel_context = bool(state.get("hotel_results")) or state.get("phase") == "ask_hotel"
-    if has_hotel_context and extract_max_price_inr(last_user_text) is not None:
+    if has_hotel_context and extract_price_range_inr(last_user_text) != (None, None):
         return True
 
     return False
@@ -92,9 +104,11 @@ Rules (follow IN ORDER):
 10. If booking_status = "waiting" and user wants alternative transport -> action = "offer_alternate"
 11. If booking_status = "waiting" and user declines alternate -> action = "ask_hotel"
 12. If transport IS booked AND no hotel booked -> ask about hotel. action = "ask_hotel"
-13. If user says YES to hotel, asks for cheaper/more/other/different hotel options,
-    or specifies a hotel price range (e.g., "below 5000", "under 3000", "cheaper options",
-    "show more hotels") -> action = "auto_book_hotel" (and put the price filter in "budget").
+13. If user says YES to hotel, asks for cheaper/costlier/more/other/different hotel options,
+    or specifies a hotel price range (e.g., "below 5000", "above 5k", "between 3000 and 7000",
+    "cheaper options", "costlier one", "show more hotels") -> action = "auto_book_hotel".
+    Preserve the direction in "budget" (e.g., "above 5000", "below 5000", "between 3000 and 7000")
+    — NEVER turn "above 5k" into "budget 5000".
     CRITICAL: NEVER claim you found hotel options or ask the user to review hotel cards
     with action = "respond". Always use action = "auto_book_hotel" to search.
 14. If user says NO to hotel (or "skip hotel") -> action = "generate_itinerary"
@@ -227,15 +241,16 @@ def router_agent(state: TravelState) -> dict:
                     }
 
         if _is_hotel_refinement_request(state, last_msg_text, raw_text):
-            cap = extract_max_price_inr(last_msg_text)
+            min_p, max_p = extract_price_range_inr(last_msg_text)
             fallback_updates = {
                 "messages": [AIMessage(content="Sure, let me search for matching hotel options for you now.")],
                 "phase": "auto_book_hotel",
                 "needs_input": "",
                 "llm_calls": llm_calls,
             }
-            if cap is not None:
-                fallback_updates["budget"] = f"below {cap}"
+            range_label = _format_range_budget(min_p, max_p)
+            if range_label:
+                fallback_updates["budget"] = range_label
             return fallback_updates
 
         return {
@@ -288,11 +303,19 @@ def router_agent(state: TravelState) -> dict:
         if _is_hotel_refinement_request(state, last_user_text, reply):
             log.info("[ROUTER] Forcing action=auto_book_hotel for hotel refinement: '%s'", last_user_text[:60])
             action = "auto_book_hotel"
-            cap = extract_max_price_inr(last_user_text)
-            if cap is not None:
-                updates["budget"] = f"below {cap}"
             if _HALLUCINATED_HOTEL_REPLY_RE.search(reply or ""):
                 reply = "Sure, let me search for matching hotel options for you now."
+
+    # Always preserve explicit price direction (e.g. "above 5k") so the LLM cannot flip it to a cap
+    if action == "auto_book_hotel":
+        min_p, max_p = extract_price_range_inr(last_user_text)
+        range_label = _format_range_budget(min_p, max_p)
+        if range_label:
+            updates["budget"] = range_label
+            if min_p is not None and max_p is None and "budget of" in (reply or "").lower():
+                reply = f"Searching for hotels in {updates.get('destination') or destination} priced above ₹{min_p:,.0f}/night..."
+            elif min_p is not None and max_p is not None and "budget of" in (reply or "").lower():
+                reply = f"Searching for hotels in {updates.get('destination') or destination} between ₹{min_p:,.0f} and ₹{max_p:,.0f}/night..."
 
     updates["phase"] = action
     updates["needs_input"] = "yes" if action in ("ask_user", "ask_hotel") else ""
