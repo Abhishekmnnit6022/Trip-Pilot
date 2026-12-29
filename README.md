@@ -16,18 +16,9 @@
 
 ## Project Walkthrough
 
-<div align="center">
-  <a href="./projectwalkthrough.mp4">
-    <img src="./projectwalkthrough.jpg" alt="TripPilot Project Walkthrough (57s)" width="760" />
-  </a>
-  <br/>
-  <p>
-    <strong><a href="./projectwalkthrough.mp4">▶ Watch Full Walkthrough (0:57)</a></strong> —
-    End-to-end demo covering multi-agent trip planning, flight &amp; train booking with reminders,
-    strict hotel price filters, visual day-by-day itineraries, Telegram bot alerts &amp; expense logging,
-    Emergency SOS, and branded PDF expense reports.
-  </p>
-</div>
+https://github.com/user-attachments/assets/55ff9b18-736e-4861-b337-9784b746c8fb
+
+> End-to-end demo (0:57) covering multi-agent trip planning, flight & train booking with reminders, strict hotel price filters, visual day-by-day itineraries, Telegram bot alerts & expense logging, Emergency SOS, and branded PDF expense reports.
 
 ---
 
