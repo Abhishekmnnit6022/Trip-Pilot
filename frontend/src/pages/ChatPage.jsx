@@ -385,15 +385,13 @@ export default function ChatPage() {
                 data: data.data,
               }]);
               
-              if (data.data && data.data.length > 0) {
+              if (data.data && data.data.length > 0 && data.type !== 'hotels') {
                  const firstItem = data.data[0];
                  let payload = null;
                  if (data.type === 'flights') {
                     payload = { bookingType: 'flight', providerName: firstItem.airline, travelDate: firstItem.travel_date || (firstItem.departure_time ? firstItem.departure_time.split('T')[0] : ''), details: firstItem };
                  } else if (data.type === 'trains') {
                     payload = { bookingType: 'train', providerName: firstItem.train_name, travelDate: firstItem.travel_date || '', details: firstItem };
-                 } else if (data.type === 'hotels') {
-                    payload = { bookingType: 'hotel', providerName: firstItem.name, travelDate: firstItem.checkin || '', details: firstItem };
                  }
                  if (payload) {
                     console.log('[TripPilot] 💳 Auto-opening BookingModal in 800ms for:', payload.bookingType, payload.providerName);

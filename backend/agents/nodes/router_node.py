@@ -5,16 +5,55 @@ and decides the next pipeline step.
 
 import json
 import logging
+import re
 from datetime import datetime, timedelta
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from backend.agents.state import TravelState
 from backend.agents.nodes.utils import extract_text, clean_llm_json
+from backend.tools.hotel_tool import extract_max_price_inr
 from backend.llm_factory import get_llm, get_active_llm_info
 
 log = logging.getLogger(__name__)
 llm = get_llm()
+
+_HOTEL_REFINEMENT_RE = re.compile(
+    r"\b(cheaper|budget\s+(?:hotel|option|stay)|less\s+expensive|lower\s+price|"
+    r"more\s+affordable|more\s+hotel|other\s+hotel|different\s+hotel|another\s+hotel|"
+    r"more\s+option|other\s+option|show\s+(?:me\s+)?more|hotel\s+option|stay\s+option|"
+    r"any\s+price|no\s+budget|no\s+limit|all\s+hotels|luxury\s+hotel)\b",
+    re.IGNORECASE,
+)
+
+_HALLUCINATED_HOTEL_REPLY_RE = re.compile(
+    r"(new hotel cards|budget-friendly options.*below|found.*hotel.*options.*review)",
+    re.IGNORECASE,
+)
+
+
+def _is_hotel_refinement_request(state: TravelState, last_user_text: str, reply: str = "") -> bool:
+    """Detect when a user is asking to re-search/filter hotels instead of chatting."""
+    destination = (state.get("destination") or "").strip()
+    if not destination or not last_user_text:
+        return False
+
+    low = last_user_text.lower()
+    # Do not hijack explicit itinerary/transport/payment intents
+    if any(k in low for k in ("payment completed", "itinerary", "return ticket", "flight", "train")):
+        return False
+
+    if _HOTEL_REFINEMENT_RE.search(last_user_text):
+        return True
+
+    if _HALLUCINATED_HOTEL_REPLY_RE.search(reply or ""):
+        return True
+
+    has_hotel_context = bool(state.get("hotel_results")) or state.get("phase") == "ask_hotel"
+    if has_hotel_context and extract_max_price_inr(last_user_text) is not None:
+        return True
+
+    return False
 
 # ─────────────────────────────────────────────────────────────────────────────
 # System prompt
@@ -53,8 +92,12 @@ Rules (follow IN ORDER):
 10. If booking_status = "waiting" and user wants alternative transport -> action = "offer_alternate"
 11. If booking_status = "waiting" and user declines alternate -> action = "ask_hotel"
 12. If transport IS booked AND no hotel booked -> ask about hotel. action = "ask_hotel"
-13. If user says YES to hotel (or provides preferences/budget) -> action = "auto_book_hotel"
-14. If user says NO to hotel -> action = "generate_itinerary"
+13. If user says YES to hotel, asks for cheaper/more/other/different hotel options,
+    or specifies a hotel price range (e.g., "below 5000", "under 3000", "cheaper options",
+    "show more hotels") -> action = "auto_book_hotel" (and put the price filter in "budget").
+    CRITICAL: NEVER claim you found hotel options or ask the user to review hotel cards
+    with action = "respond". Always use action = "auto_book_hotel" to search.
+14. If user says NO to hotel (or "skip hotel") -> action = "generate_itinerary"
 15. If hotel IS booked AND no itinerary yet -> action = "generate_itinerary"
 16. If user wants return tickets -> action = "search_return"
 17. If itinerary exists and user asks to regenerate -> action = "generate_itinerary"
@@ -167,11 +210,11 @@ def router_agent(state: TravelState) -> dict:
             "1a": "1A", "2a": "2A", "3a": "3A", "sl": "SL", "cc": "CC",
             "sleeper": "SL", "first ac": "1A", "second ac": "2A", "third ac": "3A",
         }
+        last_msg_text = (
+            extract_text(state["messages"][-1].content).lower()
+            if state.get("messages") else ""
+        )
         for keyword, tier_val in tier_map.items():
-            last_msg_text = (
-                extract_text(state["messages"][-1].content).lower()
-                if state.get("messages") else ""
-            )
             if keyword in raw_text.lower() or keyword in last_msg_text:
                 if transport_preference == "train" and origin and destination and start_date:
                     log.info("[ROUTER] Inferred train_tier=%s from keyword", tier_val)
@@ -182,6 +225,18 @@ def router_agent(state: TravelState) -> dict:
                         "needs_input": "",
                         "llm_calls": llm_calls,
                     }
+
+        if _is_hotel_refinement_request(state, last_msg_text, raw_text):
+            cap = extract_max_price_inr(last_msg_text)
+            fallback_updates = {
+                "messages": [AIMessage(content="Sure, let me search for matching hotel options for you now.")],
+                "phase": "auto_book_hotel",
+                "needs_input": "",
+                "llm_calls": llm_calls,
+            }
+            if cap is not None:
+                fallback_updates["budget"] = f"below {cap}"
+            return fallback_updates
 
         return {
             "messages": [AIMessage(content=raw_text)],
@@ -221,6 +276,23 @@ def router_agent(state: TravelState) -> dict:
 
     action = parsed.get("action", "respond")
     reply = parsed.get("response", "I can help you plan your trip!")
+
+    last_user_text = (state.get("user_query") or "").strip()
+    if not last_user_text:
+        for msg in reversed(state.get("messages", [])):
+            if isinstance(msg, HumanMessage):
+                last_user_text = extract_text(msg.content).strip()
+                break
+
+    if action not in ("auto_book_hotel", "generate_itinerary", "auto_book_train", "auto_book_flight", "search_return", "offer_alternate"):
+        if _is_hotel_refinement_request(state, last_user_text, reply):
+            log.info("[ROUTER] Forcing action=auto_book_hotel for hotel refinement: '%s'", last_user_text[:60])
+            action = "auto_book_hotel"
+            cap = extract_max_price_inr(last_user_text)
+            if cap is not None:
+                updates["budget"] = f"below {cap}"
+            if _HALLUCINATED_HOTEL_REPLY_RE.search(reply or ""):
+                reply = "Sure, let me search for matching hotel options for you now."
 
     updates["phase"] = action
     updates["needs_input"] = "yes" if action in ("ask_user", "ask_hotel") else ""

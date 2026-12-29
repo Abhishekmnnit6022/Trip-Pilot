@@ -5,6 +5,8 @@ Returns structured data for the frontend to render as cards.
 
 import json
 import logging
+import math
+import re
 import requests
 from langchain_core.messages import HumanMessage, SystemMessage
 from backend.config import RAPIDAPI_KEY
@@ -19,6 +21,176 @@ _llm = get_llm()
 RAPIDAPI_HOST = "booking-com15.p.rapidapi.com"
 DESTINATION_URL = f"https://{RAPIDAPI_HOST}/api/v1/hotels/searchDestination"
 SEARCH_URL = f"https://{RAPIDAPI_HOST}/api/v1/hotels/searchHotels"
+
+_BUDGET_KEYWORDS = (
+    "cheap", "cheaper", "cheapest", "budget", "low", "lower", "lowest",
+    "economy", "affordable", "inexpensive", "less", "below", "under",
+    "max", "upto", "up to", "within", "save", "pocket",
+)
+
+
+def parse_price_number(value) -> float | None:
+    """Parse a hotel price value into a positive finite float, or None."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+        return num if math.isfinite(num) and num > 0 else None
+
+    text = str(value).strip().lower()
+    if not text or text in ("n/a", "na", "none", "null", "unknown"):
+        return None
+
+    text = text.replace(",", "").replace("₹", "").replace("rs.", "").replace("rs", "").replace("inr", "")
+    text = text.split("/")[0].strip()
+
+    k_match = re.search(r"(\d+(?:\.\d+)?)\s*k\b", text)
+    if k_match:
+        return float(k_match.group(1)) * 1000.0
+
+    num_match = re.search(r"\d+(?:\.\d+)?", text)
+    if not num_match:
+        return None
+    num = float(num_match.group(0))
+    return num if math.isfinite(num) and num > 0 else None
+
+
+def is_budget_request(text: str) -> bool:
+    """Return True if text asks for cheaper/budget/capped hotel options."""
+    if not text:
+        return False
+    low = text.lower()
+    return any(re.search(rf"\b{re.escape(w)}\b", low) for w in _BUDGET_KEYWORDS)
+
+
+def extract_max_price_inr(text: str) -> int | None:
+    """
+    Extract an explicit maximum nightly hotel price in INR from user/budget text.
+    Handles formats like:
+      - "below 5000", "below 5000 or les", "under ₹5,000", "less than 4k"
+      - "<= 3500", "max 6000", "up to 4500", "upto 4500", "5000 or less"
+      - bare numeric budget string like "5000" or "₹4,500"
+    Returns None when no explicit price cap is present.
+    """
+    if not text:
+        return None
+    low = text.lower().replace(",", "").replace("₹", " rs ").replace("inr", " rs ").strip()
+
+    def _to_int(num_str: str, has_k: bool) -> int | None:
+        try:
+            val = float(num_str) * (1000.0 if has_k else 1.0)
+            return int(round(val)) if val >= 100 else None
+        except ValueError:
+            return None
+
+    # Qualifier BEFORE number: "below 5000", "under 4.5k", "<= 3000", "max rs 5000"
+    pre_pattern = (
+        r"(?:below|under|less\s+than|at\s+most|not\s+more\s+than|max(?:imum)?|"
+        r"up\s*to|upto|within|<=|<|budget\s+(?:is|of)?)\s*(?:rs\.?\s*)?(\d+(?:\.\d+)?)\s*(k\b)?"
+    )
+    m = re.search(pre_pattern, low)
+    if m:
+        val = _to_int(m.group(1), bool(m.group(2)))
+        if val is not None:
+            return val
+
+    # Number BEFORE qualifier: "5000 or less", "5k max", "4000 or below"
+    post_pattern = (
+        r"(?:rs\.?\s*)?(\d+(?:\.\d+)?)\s*(k\b)?\s*"
+        r"(?:rs\.?\s*)?(?:or\s+les+s?|or\s+lower|or\s+below|or\s+under|max(?:imum)?|limit|cap|only)\b"
+    )
+    m = re.search(post_pattern, low)
+    if m:
+        val = _to_int(m.group(1), bool(m.group(2)))
+        if val is not None:
+            return val
+
+    # Explicit currency amount: "rs 5000", "5k"
+    curr_pattern = r"\brs\.?\s*(\d+(?:\.\d+)?)\s*(k\b)?"
+    m = re.search(curr_pattern, low)
+    if m:
+        val = _to_int(m.group(1), bool(m.group(2)))
+        if val is not None:
+            return val
+
+    k_only = re.search(r"\b(\d+(?:\.\d+)?)\s*k\b", low)
+    if k_only:
+        val = _to_int(k_only.group(1), True)
+        if val is not None:
+            return val
+
+    # Bare numeric string (avoid matching years like 2026 if surrounded by text)
+    bare = re.fullmatch(r"(\d+(?:\.\d+)?)", low)
+    if bare:
+        val = float(bare.group(1))
+        if val >= 500:
+            return int(round(val))
+
+    return None
+
+
+def _parse_rating(raw_rating) -> float:
+    """Safely parse a hotel rating to float (0.0 if missing/invalid)."""
+    if raw_rating is None or isinstance(raw_rating, bool):
+        return 0.0
+    try:
+        val = float(raw_rating)
+        return val if math.isfinite(val) else 0.0
+    except (ValueError, TypeError):
+        return 0.0
+
+
+def _dedupe_and_filter_hotels(
+    hotels: list[dict],
+    max_price: int | None = None,
+    sort_by_price: bool = False,
+    max_results: int = 6,
+) -> list[dict]:
+    """
+    Normalize prices, deduplicate by name, strictly apply max_price filter,
+    sort appropriately, and limit to max_results.
+    """
+    seen_names: set[str] = set()
+    cleaned: list[dict] = []
+
+    for h in hotels:
+        if not isinstance(h, dict):
+            continue
+        name = str(h.get("name", "") or h.get("hotel_name", "")).strip()
+        if not name:
+            continue
+        key = re.sub(r"\s+", " ", name.casefold())
+        if key in seen_names:
+            continue
+
+        raw_price = h.get("price", h.get("price_per_night", "N/A"))
+        price_num = parse_price_number(raw_price)
+
+        # STRICT price filter: never return hotels above max_price or without a valid price
+        if max_price is not None:
+            if price_num is None or price_num > max_price:
+                continue
+
+        normalized = dict(h)
+        normalized["name"] = name
+        if price_num is not None:
+            normalized["price"] = int(round(price_num))
+        normalized["_sort_price"] = price_num if price_num is not None else float("inf")
+        normalized["_sort_rating"] = _parse_rating(h.get("rating"))
+
+        seen_names.add(key)
+        cleaned.append(normalized)
+
+    if sort_by_price or max_price is not None:
+        cleaned.sort(key=lambda x: (x["_sort_price"], -x["_sort_rating"]))
+    else:
+        cleaned.sort(key=lambda x: (-x["_sort_rating"], x["_sort_price"]))
+
+    for h in cleaned:
+        h.pop("_sort_price", None)
+        h.pop("_sort_rating", None)
+
+    return cleaned[:max_results]
 
 
 def _rapidapi_headers() -> dict[str, str]:
@@ -68,7 +240,13 @@ def _resolve_destination(destination: str) -> tuple[str, str] | None:
 
 
 def _search_rapidapi(
-    destination: str, checkin: str, checkout: str, budget: str = ""
+    destination: str,
+    checkin: str,
+    checkout: str,
+    budget: str = "",
+    max_price: int | None = None,
+    sort_by_price: bool = False,
+    max_results: int = 6,
 ) -> list[dict]:
     """Search hotels via RapidAPI Booking.com endpoint."""
     if not RAPIDAPI_KEY:
@@ -95,9 +273,9 @@ def _search_rapidapi(
         "languagecode": "en-us",
         "currency_code": "INR",
     }
-    
-    # If budget indicates cheap/economy, explicitly ask RapidAPI to sort by price
-    if budget and any(w in budget.lower() for w in ["cheap", "budget", "low", "economy", "affordable"]):
+
+    want_cheap = sort_by_price or max_price is not None or is_budget_request(budget)
+    if want_cheap:
         params["order_by"] = "price"
 
     try:
@@ -111,67 +289,76 @@ def _search_rapidapi(
     hotels: list[dict] = []
     items = data.get("data", {}).get("hotels", []) if isinstance(data.get("data"), dict) else []
 
-    for hotel in items[:15]:  # Fetch more to allow for good sorting
+    booking_url = get_booking_hotel_url(destination, checkin, checkout)
+    mmt_url = get_makemytrip_hotel_url(destination, checkin, checkout)
+
+    for hotel in items:
         prop = hotel.get("property", {})
-        
-        # Parse price safely
         raw_price = prop.get("priceBreakdown", {}).get("grossPrice", {}).get("value", "N/A")
-        price = raw_price if isinstance(raw_price, (int, float)) else float('inf')
-        
-        # Parse rating safely
         raw_rating = prop.get("reviewScore", 0)
-        rating = float(raw_rating) if str(raw_rating).replace('.', '', 1).isdigit() else 0.0
 
         hotels.append(
             {
                 "name": prop.get("name", "Unknown Hotel"),
                 "rating": raw_rating if raw_rating else "N/A",
-                "rating_num": rating,
                 "rating_word": prop.get("reviewScoreWord", ""),
                 "price": raw_price,
-                "sort_price": price,
                 "currency": prop.get("priceBreakdown", {}).get("grossPrice", {}).get("currency", "INR"),
                 "photo_url": prop.get("photoUrls", [""])[0] if prop.get("photoUrls") else "",
                 "checkin": checkin,
                 "checkout": checkout,
-                "booking_url": get_booking_hotel_url(destination, checkin, checkout),
+                "booking_url": booking_url,
+                "mmt_url": mmt_url,
             }
         )
-        
-    # Sort by Price (Cheaper first), then by Rating (Best first)
-    hotels.sort(key=lambda x: (x["sort_price"], -x["rating_num"]))
-    
-    # Clean up temporary sort keys and limit to top 6
-    for h in hotels:
-        h.pop("sort_price", None)
-        h.pop("rating_num", None)
 
-    return hotels[:6]
+    return _dedupe_and_filter_hotels(
+        hotels,
+        max_price=max_price,
+        sort_by_price=want_cheap,
+        max_results=max_results,
+    )
 
 
 _PARSE_PROMPT = """\
 You are a data extraction assistant. Given raw web search results about hotels,
 extract a JSON object containing an array of hotel objects under the key "hotels".
 
+Extract ALL distinct real hotels mentioned in the search results (aim for 5 to 8 hotels when available).
 Each hotel object MUST have these keys:
-  - name: string (The exact name of the hotel)
-  - rating: string or number (e.g. 4.5 or 9.2, use "N/A" if unknown)
-  - rating_word: string (e.g. "Excellent", "Good", use "N/A" if unknown)
-  - price: integer (IMPORTANT: MUST be a plain integer in INR. Do not include '₹', commas, or '/night'. Estimate if foreign currency. If unknown, estimate based on hotel quality.)
+  - name: string (The exact name of the hotel — skip generic listicle titles like "10 Best Hotels")
+  - rating: string or number (e.g. 4.5 or 8.2 out of 10, use "N/A" if unknown)
+  - rating_word: string (e.g. "Excellent", "Very Good", "Good", use "N/A" if unknown)
+  - price: integer or null (IMPORTANT: plain integer nightly price in INR with no '₹', commas, or '/night'. Only include a price if it is stated or clearly indicated in the results; use null if no price is mentioned. Do NOT invent fake prices.)
   - amenities: string (e.g. "WiFi, Pool", max 3 words. Use "N/A" if unknown)
 
+If a maximum price cap is specified, ONLY include hotels whose nightly price is at or below that cap.
 Return ONLY a valid JSON object like {"hotels": [...]}. No markdown, no explanation.
-If you cannot find any hotels, return {"hotels": []}
+If you cannot find any matching hotels, return {"hotels": []}
 """
 
 
 def _search_tavily_fallback(
-    destination: str, checkin: str, checkout: str, budget: str = ""
+    destination: str,
+    checkin: str,
+    checkout: str,
+    budget: str = "",
+    max_price: int | None = None,
+    sort_by_price: bool = False,
+    max_results: int = 6,
 ) -> list[dict]:
     """Fallback: search hotels via Tavily + LLM parsing."""
-    raw = tavily_hotel_search(destination, checkin, checkout, budget)
+    raw = tavily_hotel_search(destination, checkin, checkout, budget, max_price=max_price)
     if not raw or raw == "No results found.":
         return []
+
+    budget_instruction = f"The user's budget note is: '{budget}'." if budget else "No strict budget note."
+    cap_instruction = (
+        f"STRICT REQUIREMENT: Only include hotels with nightly price <= {max_price} INR. "
+        f"Exclude any hotel above {max_price} INR or with an unknown price."
+        if max_price is not None
+        else "Include a diverse set of up to 8 distinct real hotels."
+    )
 
     try:
         response = _llm.invoke(
@@ -179,9 +366,9 @@ def _search_tavily_fallback(
                 SystemMessage(content=_PARSE_PROMPT),
                 HumanMessage(
                     content=(
-                        f"Extract hotel information from these search results "
-                        f"for hotels in {destination}.\n"
-                        f"IMPORTANT: The user has a budget constraint: '{budget}'. Try to pick hotels that fit this budget if possible.\n\n{raw}"
+                        f"Extract distinct real hotels in {destination} from these search results.\n"
+                        f"{budget_instruction}\n"
+                        f"{cap_instruction}\n\n{raw}"
                     )
                 ),
             ]
@@ -191,11 +378,13 @@ def _search_tavily_fallback(
             content_val = " ".join(item.get("text", "") for item in content_val if isinstance(item, dict) and "text" in item)
         content = str(content_val).strip()
         if content.startswith("```json"):
-            content = content[7:-3]
+            content = content[7:]
         elif content.startswith("```"):
-            content = content[3:-3]
+            content = content[3:]
+        if content.endswith("```"):
+            content = content[:-3]
         content = content.strip()
-        
+
         parsed = json.loads(content)
         hotels = parsed.get("hotels", []) if isinstance(parsed, dict) else parsed
         if not isinstance(hotels, list):
@@ -207,26 +396,62 @@ def _search_tavily_fallback(
     booking_url = get_booking_hotel_url(destination, checkin, checkout)
     mmt_url = get_makemytrip_hotel_url(destination, checkin, checkout)
     for h in hotels:
-        h.setdefault("photo_url", "")
-        h.setdefault("checkin", checkin)
-        h.setdefault("checkout", checkout)
-        h["booking_url"] = booking_url
-        h["mmt_url"] = mmt_url
+        if isinstance(h, dict):
+            h.setdefault("photo_url", "")
+            h.setdefault("checkin", checkin)
+            h.setdefault("checkout", checkout)
+            h["booking_url"] = booking_url
+            h["mmt_url"] = mmt_url
 
-    return hotels
+    want_cheap = sort_by_price or max_price is not None or is_budget_request(budget)
+    return _dedupe_and_filter_hotels(
+        hotels,
+        max_price=max_price,
+        sort_by_price=want_cheap,
+        max_results=max_results,
+    )
 
 
 def search_hotels_structured(
-    destination: str, checkin: str = "", checkout: str = "", budget: str = ""
+    destination: str,
+    checkin: str = "",
+    checkout: str = "",
+    budget: str = "",
+    max_price: int | None = None,
+    sort_by_price: bool = False,
+    max_results: int = 6,
 ) -> list[dict]:
     """
     Search hotels — tries RapidAPI first, falls back to Tavily.
-    Returns a list of hotel dicts.
+    Applies strict price filtering when max_price is provided or implied by budget.
+    Returns up to max_results hotel dicts, or [] if none match.
     """
-    hotels = _search_rapidapi(destination, checkin, checkout, budget)
+    effective_max_price = max_price if max_price is not None else extract_max_price_inr(budget)
+    want_cheap = sort_by_price or effective_max_price is not None or is_budget_request(budget)
+
+    hotels = _search_rapidapi(
+        destination,
+        checkin,
+        checkout,
+        budget,
+        max_price=effective_max_price,
+        sort_by_price=want_cheap,
+        max_results=max_results,
+    )
     if not hotels:
-        log.info("RapidAPI returned no results, falling back to Tavily")
-        hotels = _search_tavily_fallback(destination, checkin, checkout, budget)
+        log.info(
+            "RapidAPI returned no matching hotels (max_price=%s), falling back to Tavily",
+            effective_max_price,
+        )
+        hotels = _search_tavily_fallback(
+            destination,
+            checkin,
+            checkout,
+            budget,
+            max_price=effective_max_price,
+            sort_by_price=want_cheap,
+            max_results=max_results,
+        )
     return hotels
 
 

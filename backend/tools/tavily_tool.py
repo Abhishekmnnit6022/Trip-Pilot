@@ -55,16 +55,32 @@ def search_trains(origin: str, destination: str, date: str = "") -> str:
     return tavily_search(query, max_results=5)
 
 
-def search_hotels(destination: str, checkin: str = "", checkout: str = "", budget: str = "") -> str:
+def search_hotels(
+    destination: str,
+    checkin: str = "",
+    checkout: str = "",
+    budget: str = "",
+    max_price: int | None = None,
+) -> str:
     """Search for hotels at a destination using Tavily."""
     dates_part = f" checkin {checkin} checkout {checkout}" if checkin else ""
-    budget_term = "budget affordable cheap" if budget and any(w in budget.lower() for w in ["cheap", "budget", "low", "economy"]) else "best"
-    query = (
-        f"{budget_term} hotels in {destination}{dates_part} "
-        f"price rating reviews "
-        f"site:booking.com OR site:makemytrip.com OR site:goibibo.com"
+    budget_lower = (budget or "").lower()
+    is_budget = any(
+        w in budget_lower
+        for w in ["cheap", "cheaper", "budget", "low", "lower", "economy", "affordable", "below", "under", "less", "inexpensive"]
     )
-    return tavily_search(query, max_results=5)
+    if max_price:
+        budget_term = f"budget hotels under {max_price} INR per night"
+    elif is_budget:
+        budget_term = "budget affordable cheap hotels"
+    else:
+        budget_term = "best hotels"
+    query = (
+        f"{budget_term} in {destination}{dates_part} "
+        f"price per night rating reviews "
+        f"site:booking.com OR site:makemytrip.com OR site:goibibo.com OR site:agoda.com"
+    )
+    return tavily_search(query, max_results=10)
 
 
 def search_attractions(destination: str) -> str:
