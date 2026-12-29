@@ -29,36 +29,41 @@ class TripReport(FPDF):
 
     def header(self):
         """Render branded header with logo on every page."""
-        # Clean white header background
-        self.set_fill_color(255, 255, 255)
+        # Dark navy header background so the white + teal transparent logo is crisp and clear
+        self.set_fill_color(15, 23, 42)
         self.rect(0, 0, 210, 42, "F")
 
         # Teal accent stripe at the bottom of the header
         self.set_fill_color(94, 172, 163)  # Matches logo teal
         self.rect(0, 42, 210, 2, "F")
 
-        # Logo handling — logo has dark navy + teal on white/transparent bg
+        # Logo handling — logo.png is white + teal on a transparent background
         if os.path.exists(_LOGO_PATH):
             try:
-                self.image(_LOGO_PATH, x=12, y=6, h=30)
+                self.image(_LOGO_PATH, x=12, y=7, h=28)
             except Exception:
                 self._render_text_fallback()
         else:
             self._render_text_fallback()
 
-        # Tagline below logo
-        self.set_font("Helvetica", "I", 9)
-        self.set_text_color(120, 140, 155)
-        self.set_xy(12, 36)
-        self.cell(80, 8, "AI-Powered Travel Planning", align="L")
+        # Right-aligned tagline (clear of logo)
+        self.set_font("Helvetica", "B", 11)
+        self.set_text_color(241, 245, 249)
+        self.set_xy(110, 13)
+        self.cell(88, 7, "Official Expense Report", align="R")
 
-        self.ln(35)
-        
+        self.set_font("Helvetica", "I", 9)
+        self.set_text_color(148, 163, 184)
+        self.set_xy(110, 21)
+        self.cell(88, 6, "AI-Powered Travel Planning", align="R")
+
+        self.set_y(50)
+
     def _render_text_fallback(self):
         """Fallback header text if logo is missing."""
         self.set_font("Helvetica", "B", 24)
-        self.set_text_color(15, 23, 42)  # Dark navy text on white bg
-        self.set_xy(15, 12)
+        self.set_text_color(255, 255, 255)  # White text on dark navy bg
+        self.set_xy(15, 11)
         self.cell(0, 10, "TripPilot", align="L")
 
         self.set_font("Helvetica", "", 10)

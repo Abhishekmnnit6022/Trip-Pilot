@@ -14,6 +14,23 @@
 
 ---
 
+## Project Walkthrough
+
+<div align="center">
+  <a href="./projectwalkthrough.mp4">
+    <img src="./projectwalkthrough.jpg" alt="TripPilot Project Walkthrough (57s)" width="760" />
+  </a>
+  <br/>
+  <p>
+    <strong><a href="./projectwalkthrough.mp4">▶ Watch Full Walkthrough (0:57)</a></strong> —
+    End-to-end demo covering multi-agent trip planning, flight &amp; train booking with reminders,
+    strict hotel price filters, visual day-by-day itineraries, Telegram bot alerts &amp; expense logging,
+    Emergency SOS, and branded PDF expense reports.
+  </p>
+</div>
+
+---
+
 ## What is TripPilot?
 
 TripPilot is a **multi-agent AI travel planning platform** that converts a single conversational message into a fully planned, bookable trip — complete with flight/train/hotel search, a day-by-day visual itinerary, a weather-aware packing checklist, and a personalization engine that learns your travel preferences over time.
